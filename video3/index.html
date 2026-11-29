@@ -1,0 +1,329 @@
+<!DOCTYPE html>
+<html lang="he" dir="rtl">
+<head>
+<meta charset="utf-8">
+<title>p100 — הדף הריק</title>
+<style>
+/* גופן: Heebo (רישיון SIL OFL 1.1, מתיר הטמעה), מוטמע כקבצים מקומיים */
+@font-face{font-family:"HeeboHe";font-weight:500;src:url("fonts/heebo-hebrew-500-normal.woff2") format("woff2");}
+@font-face{font-family:"HeeboHe";font-weight:900;src:url("fonts/heebo-hebrew-900-normal.woff2") format("woff2");}
+@font-face{font-family:"HeeboLat";font-weight:500;src:url("fonts/heebo-latin-500-normal.woff2") format("woff2");}
+@font-face{font-family:"HeeboLat";font-weight:900;src:url("fonts/heebo-latin-900-normal.woff2") format("woff2");}
+html,body{margin:0;background:#cfc8b6;height:100%;overflow:hidden}
+canvas{display:block;margin:0 auto;height:100vh;width:auto}
+body.render canvas{height:1920px;width:1080px;margin:0}
+</style>
+</head>
+<body>
+<canvas id="c" width="1080" height="1920"></canvas>
+<script>
+// ───────────────────────── תזמון: לעדכן כאן אחרי ההקלטה ─────────────────────────
+// זמן ההתחלה (בשניות) של כל משפט בקריינות, לפי הסדר. DURATION = סוף הסרטון.
+const SCENE_STARTS = [0, 4.5, 10, 16.5, 20.5, 26.5];
+const DURATION = 31;
+// ────────────────────────────────────────────────────────────────────────────────
+
+const W = 1080, H = 1920, FPS = 30;
+const C = { desk1:'#ece7db', desk2:'#e0d9c9', page:'#fbfaf7', cream:'#f3eee2', ink:'#0a241c', panel:'#12382c', orange:'#ff7a45', orangeT:'#e8551f', green:'#1f6b4e', gray:'#9aa39c', straw:'#efe2bd', gold:'#d4b06a' };
+const FONT = '"HeeboHe","HeeboLat",sans-serif';
+const canvas = document.getElementById('c');
+const ctx = canvas.getContext('2d');
+
+// ── עזרים ──
+const clamp = (x,a=0,b=1)=>Math.min(b,Math.max(a,x));
+const lerp = (a,b,p)=>a+(b-a)*p;
+const prog = (t,a,b)=>clamp((t-a)/(b-a));
+const eOut = p=>1-Math.pow(1-p,3);
+const eIn = p=>p*p*p;
+const eInOut = p=>p<.5?4*p*p*p:1-Math.pow(-2*p+2,3)/2;
+const eBack = p=>{const c1=1.70158,c3=c1+1;return 1+c3*Math.pow(p-1,3)+c1*Math.pow(p-1,2);};
+const rnd = i=>{const x=Math.sin(i*127.1+311.7)*43758.5453;return x-Math.floor(x);};
+let GA = 1;
+const setA = a=>{ctx.globalAlpha=clamp(GA*a);};
+
+function setFont(size,weight){ctx.font=`${weight} ${size}px ${FONT}`;}
+// טקסט שמתכווץ אוטומטית כדי לא לחרוג מ-maxW
+function text(str,x,y,size,o={}){
+  const {weight=900,color=C.ink,align='center',maxW=W-160,alpha=1,dir='rtl'}=o;
+  ctx.direction=dir;ctx.textBaseline='middle';ctx.textAlign=align;
+  let s=size;setFont(s,weight);
+  while(ctx.measureText(str).width>maxW&&s>20){s-=2;setFont(s,weight);}
+  setA(alpha);ctx.fillStyle=color;ctx.fillText(str,x,y);
+  return ctx.measureText(str).width;
+}
+// טקסט שנכנס בעלייה עדינה
+function riseText(str,x,y,size,p,o={}){ const e=eOut(p); text(str,x,y+(1-e)*36,size,{...o,alpha:(o.alpha??1)*e}); }
+function rr(x,y,w,h,r){ctx.beginPath();ctx.roundRect(x,y,w,h,r);}
+const SHADOW='rgba(60,45,15,0.20)',GLOW_GOLD='rgba(212,176,106,0.55)',GLOW_ORANGE='rgba(255,122,69,0.6)';
+function sh(blur=42,oy=18,col=SHADOW){ctx.shadowColor=col;ctx.shadowBlur=blur;ctx.shadowOffsetX=0;ctx.shadowOffsetY=oy;}
+function noSh(){ctx.shadowColor='transparent';ctx.shadowBlur=0;ctx.shadowOffsetY=0;}
+const hex=c=>[1,3,5].map(i=>parseInt(c.slice(i,i+2),16));
+function mix(c1,c2,p){const a=hex(c1),b=hex(c2);return `rgb(${a.map((v,i)=>Math.round(lerp(v,b[i],p))).join(',')})`;}
+function bubble(x,y,w,h,color,o={}){
+  const {tail='right',r=Math.min(44,h/2),alpha=1,tailK=1,shadow=true}=o;
+  // גוף וזנב בנתיב אחד (אותו כיוון סיבוב), כדי שלא תהיה חפיפה כפולה בזמן דהייה
+  setA(alpha);ctx.fillStyle=color;ctx.beginPath();ctx.roundRect(x,y,w,h,Math.min(r,w/2,h/2));
+  if(tail==='right'&&tailK>0){const ax=x+w-r*.9,ay=y+h-2,bx=x+w-8,by=y+h-r*.9,mx=(ax+bx)/2,my=(ay+by)/2;
+    ctx.moveTo(ax,ay);ctx.lineTo(bx,by);ctx.lineTo(lerp(mx,x+w+14,tailK),lerp(my,y+h+16,tailK));ctx.closePath();}
+  if(shadow)sh();ctx.fill('nonzero');noSh();
+}
+// טיפוגרפיה קינטית: כל מילה נכנסת בנפרד — קפיצה, מתיחה ונחיתה. specs[i]={t0,color,glow}
+function kWords(words,cx,y,size,lt,specs,o={}){
+  const {maxW=W-170,weight=900,align='center'}=o;
+  ctx.direction='rtl';ctx.textBaseline='middle';ctx.textAlign='center';
+  let s=size,ws,tot;
+  for(;;){setFont(s,weight);ws=words.map(w=>ctx.measureText(w).width);tot=ws.reduce((a,b)=>a+b,0)+s*.26*(words.length-1);if(tot<=maxW||s<=24)break;s-=2;}
+  const right=align==='right'?cx:cx+tot/2;let xr=right;
+  words.forEach((w,i)=>{const wc=xr-ws[i]/2;xr-=ws[i]+s*.26;
+    const sp=specs[i],p=prog(lt,sp.t0,sp.t0+.4);if(p<=0)return;
+    const e=eBack(p),eo=eOut(p),q=Math.sin(prog(lt,sp.t0+.4,sp.t0+.66)*Math.PI);
+    const sx=lerp(.5,1,e)*(1+.05*q),sy=lerp(.5,1,e)*(1+.45*(1-eo))*(1-.09*q);
+    ctx.save();ctx.translate(wc,y+(1-eo)*80+s*.35);ctx.rotate((1-eo)*(i%2?-.14:.14));ctx.scale(sx,sy);
+    setA(clamp(p*3.5));if(sp.glow){ctx.shadowColor=sp.glow;ctx.shadowBlur=36;}
+    setFont(s,weight);ctx.fillStyle=sp.color;ctx.fillText(w,0,-s*.35);ctx.restore();});
+  return {s,right,tot};
+}
+function kinetic(str,cx,y,size,lt,t0,o={}){
+  const {color=C.ink,glow=null,stagger=.11,mark=null,markT=null}=o;
+  const words=str.split(' ');
+  const L=kWords(words,cx,y,size,lt,words.map((w,i)=>({t0:t0+i*stagger,color,glow})),o);
+  if(mark){const tm=markT??(t0+words.length*stagger+.3),mp=eOut(prog(lt,tm,tm+.45));
+    if(mp>0){setA(1);ctx.fillStyle=mark;rr(L.right-L.tot*mp,y+L.s*.66,L.tot*mp,L.s*.075,L.s*.04);ctx.fill();}}
+  return L;
+}
+function pill(cx,cy,str,size,o={}){
+  const {bg=C.panel,color=C.ink,stroke=C.gold,alpha=1,scale=1,padX=38,weight=900,dot=null}=o;
+  ctx.direction='rtl';setFont(size,weight);
+  const tw=ctx.measureText(str).width, w=tw+padX*2+(dot?34:0), h=size*1.55;
+  ctx.save();ctx.translate(cx,cy);ctx.scale(scale,scale);
+  setA(alpha);ctx.fillStyle=bg;rr(-w/2,-h/2,w,h,h/2);if(bg[0]==='#')sh(30,12);ctx.fill();noSh();
+  if(stroke){ctx.strokeStyle=stroke;ctx.lineWidth=3;ctx.stroke();}
+  if(dot){ctx.fillStyle=dot;ctx.beginPath();ctx.arc(w/2-padX-4,0,11,0,7);ctx.fill();}
+  ctx.textAlign='center';ctx.textBaseline='middle';ctx.fillStyle=color;
+  ctx.fillText(str,dot?-17:0,size*0.04);
+  ctx.restore();
+}
+// קו שבור שמצויר בהדרגה (pts = [[x,y],...])
+function polyProg(pts,p,color,lw){
+  if(p<=0)return;let tot=0;const L=[];
+  for(let i=1;i<pts.length;i++){const d=Math.hypot(pts[i][0]-pts[i-1][0],pts[i][1]-pts[i-1][1]);L.push(d);tot+=d;}
+  let left=tot*clamp(p);ctx.beginPath();ctx.moveTo(pts[0][0],pts[0][1]);
+  for(let i=1;i<pts.length&&left>0;i++){const k=Math.min(1,left/L[i-1]);
+    ctx.lineTo(lerp(pts[i-1][0],pts[i][0],k),lerp(pts[i-1][1],pts[i][1],k));left-=L[i-1];}
+  ctx.strokeStyle=color;ctx.lineWidth=lw;ctx.lineCap='round';ctx.lineJoin='round';ctx.stroke();
+}
+function check(cx,cy,s,p,color,lw){polyProg([[cx-.45*s,cy+.02*s],[cx-.12*s,cy+.34*s],[cx+.48*s,cy-.32*s]],p,color,lw);}
+function typingDots(cx,cy,t,color,gap=46,r=13){
+  for(let i=0;i<3;i++){const b=Math.max(0,Math.sin(t*5-i*.7))*14;ctx.fillStyle=color;ctx.beginPath();ctx.arc(cx+(i-1)*gap,cy-b,r,0,7);ctx.fill();}
+}
+function logo(cx,cy,size,alpha=1){
+  ctx.direction='ltr';ctx.textBaseline='middle';ctx.textAlign='left';
+  setFont(size,900);const w1=ctx.measureText('p100').width;
+  setFont(size,500);const w2=ctx.measureText(' agency').width;
+  const x0=cx-(w1+w2)/2;setA(alpha);
+  setFont(size,900);ctx.fillStyle=C.gold;ctx.fillText('p100',x0,cy);
+  setFont(size,500);ctx.fillStyle=C.cream;ctx.fillText(' agency',x0+w1,cy);
+  return {x0,w:w1+w2};
+}
+// מילים בעברית מימין לשמאל, כל אחת עם צבע/שקיפות משלה
+function rtlWords(words,cx,y,size,styles){
+  ctx.direction='rtl';ctx.textBaseline='middle';ctx.textAlign='right';setFont(size,900);
+  const sp=size*.28, ws=words.map(w=>ctx.measureText(w).width);
+  let x=cx+(ws.reduce((a,b)=>a+b,0)+sp*(words.length-1))/2;
+  words.forEach((w,i)=>{const st=styles[i];const e=eOut(st.p);setA(e);ctx.fillStyle=st.color;ctx.fillText(w,x,y+(1-e)*36);x-=ws[i]+sp;});
+}
+
+const S=SCENE_STARTS,E=i=>i+1<S.length?S[i+1]:DURATION;
+const PG={x:130,y:540,w:820,h:700};       // הדף: הגיבור של הסרטון, נשאר במקומו לכל אורכו
+const stampT=()=>S[4]+2.7;                 // רגע החותמת (אחרי שקט ארוך)
+
+// ── רקע (שולחן) ──
+function background(t){
+  ctx.globalAlpha=1;const g=ctx.createLinearGradient(0,0,0,H);g.addColorStop(0,C.desk1);g.addColorStop(1,C.desk2);ctx.fillStyle=g;ctx.fillRect(0,0,W,H);
+  const x=540+Math.sin(t*.12)*160,y=560+Math.cos(t*.1)*90,rg=ctx.createRadialGradient(x,y,0,x,y,900);
+  rg.addColorStop(0,'rgba(255,252,244,0.55)');rg.addColorStop(1,'rgba(255,252,244,0)');ctx.fillStyle=rg;ctx.fillRect(0,0,W,H);
+}
+const grainTile=(()=>{const g=document.createElement('canvas');g.width=g.height=256;const x=g.getContext('2d'),im=x.createImageData(256,256);let sd=12345;
+  for(let i=0;i<im.data.length;i+=4){sd=(sd*1664525+1013904223)>>>0;const v=128+((sd>>>16)%64-32);im.data[i]=im.data[i+1]=im.data[i+2]=v;im.data[i+3]=255;}
+  x.putImageData(im,0,0);return g;})();
+let grainPat=null;
+function post(){
+  ctx.globalAlpha=1;const v=ctx.createRadialGradient(540,800,600,540,800,1300);v.addColorStop(0,'rgba(70,55,25,0)');v.addColorStop(1,'rgba(70,55,25,0.16)');
+  ctx.fillStyle=v;ctx.fillRect(0,0,W,H);
+  grainPat=grainPat||ctx.createPattern(grainTile,'repeat'); // גרעיניות נייר קבועה
+  ctx.save();ctx.globalCompositeOperation='overlay';ctx.globalAlpha=.12;ctx.fillStyle=grainPat;ctx.fillRect(0,0,W,H);ctx.restore();
+}
+
+// ── הדף ──
+function page(t){
+  GA=1;setA(1);ctx.fillStyle=C.page;rr(PG.x,PG.y,PG.w,PG.h,26);sh(64,28,'rgba(60,45,15,0.24)');ctx.fill();noSh();
+  setA(.05);ctx.strokeStyle=C.ink;ctx.lineWidth=2;
+  for(let y=720;y<1200;y+=80){ctx.beginPath();ctx.moveTo(180,y);ctx.lineTo(900,y);ctx.stroke();}
+  if(t<S[1]+.4&&Math.floor(t*2.2)%2===0){setA(1-prog(t,S[1],S[1]+.4));ctx.fillStyle=C.ink;ctx.fillRect(884,618,6,58);} // סמן מהבהב על דף ריק
+}
+
+// ── כותרות: שתי שורות מעל הדף לכל סצנה ──
+const HEAD=[
+  [['תוכן שיווקי לעסק שלך.','ink',-2],['בלי לפנות זמן.','orangeT',-2,.5]],
+  [['אפליקציה במנוי.','ink',.5],['לעסקים קטנים.','orangeT',.95]],
+  [['משפט אחד נכנס.','ink',.2],['תוכן יוצא.','orangeT',3.3]],
+  [['תמונה אחת.','ink',.2],['גם סרטון.','orangeT',1.3]],
+  [['קודם האישור שלך.','ink',.3]],
+  [['תוכן שיווקי.','ink',.5],['בלי לפנות זמן.','orangeT',.95]],
+];
+function headlines(t){
+  for(let i=0;i<S.length;i++){
+    if(t<S[i]||t>=E(i))continue;
+    const lt=t-S[i],d=E(i)-S[i],out=i===S.length-1?0:eIn(prog(lt,d-.3,d));
+    GA=1-out;ctx.save();ctx.translate(0,-30*out);
+    if(i===0){ctx.direction='ltr';ctx.textAlign='center';ctx.textBaseline='middle';setFont(66,900);setA(1);ctx.fillStyle=C.ink;ctx.fillText('p100',540,190);
+      ctx.fillStyle=C.orange;ctx.fillRect(492,232,96,7);}
+    const one=HEAD[i].length===1;
+    HEAD[i].forEach(([str,col,t0,markT],k)=>kinetic(str,540,one?365:300+k*128,108,lt,t0,{color:C[col],maxW:860,mark:k===1&&i!==1&&i!==3?C.ink:null,markT:markT??undefined}));
+    ctx.restore();
+  }
+  GA=1;
+}
+
+// ── סצנה 1: פתקיות של יום עבודה נערמות על הדף הריק ──
+const NOTES=[[745,705,-.08,'לקוחות','straw'],[370,770,.1,'הזמנות','straw'],[650,935,.05,'ספקים','orange'],[310,1045,-.12,'חשבוניות','straw'],[735,1115,.09,'מלאי','straw']];
+function notes(t){
+  NOTES.forEach(([x,y,r,lab,col],k)=>{
+    const tin=.7+k*.5,p=prog(t,tin,tin+.35);if(p<=0)return;
+    const q=eIn(prog(t,S[1]-.1+k*.05,S[1]+.5+k*.05));if(q>=1)return;
+    const dir=x>540?1:-1,e=eOut(p),sc=lerp(1.25,1,e);
+    ctx.save();ctx.translate(x+dir*q*900,y-(1-e)*90);ctx.rotate(r+dir*q*.5+Math.sin(t*1.2+k)*.008);ctx.scale(sc,sc);
+    GA=clamp(p*3);setA(1);ctx.fillStyle=C[col];rr(-120,-78,240,156,10);sh(30,14);ctx.fill();noSh();
+    text(lab,0,5,52,{maxW:200});ctx.restore();});
+  GA=1;
+}
+
+// ── השם p100: נכתב על הדף (סצנה 2), מתכווץ לכותרת הדף (3–5), וחוזר גדול בסיום (6) ──
+function wordmark(t){
+  const t1=S[1]+.6;if(t<t1)return;
+  const p1=eInOut(prog(t,S[2]-.45,S[2]+.25)),p2=eInOut(prog(t,S[5]-.05,S[5]+.75));
+  const x=lerp(lerp(540,238,p1),540,p2),y=lerp(lerp(815,612,p1),850,p2),s=lerp(lerp(250,58,p1),290,p2),wp=eInOut(prog(t,t1,t1+1));
+  ctx.direction='ltr';ctx.textAlign='center';ctx.textBaseline='middle';setFont(s,900);const w=ctx.measureText('p100').width;
+  GA=1;setA(1);ctx.save();if(wp<1){ctx.beginPath();ctx.rect(x-w/2-10,y-s,(w+20)*wp,2*s);ctx.clip();}
+  ctx.fillStyle=C.ink;ctx.fillText('p100',x,y);ctx.restore();
+  if(wp<1){ctx.fillStyle=C.orange;ctx.fillRect(x-w/2-6+(w+20)*wp,y-s*.42,8,s*.84);}
+  const u=eOut(prog(t,t1+1.1,t1+1.6))*(1-p1)+eOut(prog(t,S[5]+.9,S[5]+1.4));
+  if(u>0){ctx.fillStyle=C.orange;rr(x+w/2-w*u,y+s*.46,w*u,s*.065,s*.03);ctx.fill();}
+}
+function chips2(t){
+  const a=1-prog(t,E(1)-.5,E(1)-.2);if(a<=0)return;
+  [['רעיונות',690,1055],['טקסטים',400,1055],['תמונות',690,1150],['סרטונים',400,1150]].forEach(([s,x,y],k)=>{
+    const p=prog(t,S[1]+2.6+k*.35,S[1]+2.95+k*.35);if(p>0)pill(x,y,s,46,{bg:C.page,color:C.ink,stroke:C.ink,scale:eBack(p),alpha:clamp(p*3)*a});});
+}
+
+// ── איורים של תוצרים ──
+function postCard(x,y,w,h,acc){
+  ctx.fillStyle=C.cream;rr(x,y,w,h,w*.07);sh(26,12);ctx.fill();noSh();ctx.strokeStyle='rgba(10,36,28,0.16)';ctx.lineWidth=2.5;ctx.stroke();
+  ctx.fillStyle=C.ink;ctx.beginPath();ctx.arc(x+w*.85,y+h*.13,w*.065,0,7);ctx.fill();
+  const a0=ctx.globalAlpha;ctx.globalAlpha=a0*.75;rr(x+w*.42,y+h*.105,w*.32,h*.05,h*.025);ctx.fill();
+  [.9,.78,.84,.55].forEach((bw,j)=>{rr(x+w*.93-w*.86*bw,y+h*(.28+j*.115),w*.86*bw,h*.05,h*.025);ctx.fill();});
+  ctx.globalAlpha=a0;ctx.fillStyle=acc;rr(x+w*.93-w*.4,y+h*.8,w*.4,h*.07,h*.035);ctx.fill();
+}
+function pic(x,y,w,h,acc,t,moving){
+  const m=Math.min(w,h),cx=x+w*.47,cy=y+h*.6;
+  ctx.save();rr(x,y,w,h,m*.07);sh(26,12);ctx.fillStyle=C.panel;ctx.fill();noSh();ctx.clip();
+  ctx.fillStyle=acc;ctx.beginPath();ctx.arc(x+w*.76,y+h*.2,m*.1,0,7);ctx.fill();
+  ctx.fillStyle='#1d4a3a';ctx.fillRect(x,y+h*.78,w,h*.22);
+  ctx.fillStyle=acc;ctx.beginPath();ctx.ellipse(cx,cy+m*.2,m*.3,m*.05,0,0,7);ctx.fill();
+  ctx.strokeStyle=C.cream;ctx.lineWidth=m*.045;ctx.beginPath();ctx.arc(cx+m*.2,cy+m*.04,m*.085,-1.3,1.3);ctx.stroke();
+  ctx.fillStyle=C.cream;ctx.beginPath();ctx.moveTo(cx-m*.21,cy-m*.1);ctx.lineTo(cx+m*.21,cy-m*.1);ctx.lineTo(cx+m*.15,cy+m*.17);ctx.quadraticCurveTo(cx,cy+m*.21,cx-m*.15,cy+m*.17);ctx.closePath();ctx.fill();
+  ctx.lineWidth=m*.028;ctx.lineCap='round';ctx.globalAlpha*=.75;
+  for(let j=-1;j<=1;j++){const ph=moving?t*2.2+j:j;ctx.beginPath();
+    for(let q=0;q<=10;q++){const yy=cy-m*.15-q*m*.02,xx=cx+j*m*.1+Math.sin(q*.7+ph)*m*.025;q?ctx.lineTo(xx,yy):ctx.moveTo(xx,yy);}ctx.stroke();}
+  ctx.restore();
+}
+
+// ── סצנות 3–5: המשפט המוקלד מתפרק לתוצרים, התמונה מולידה סרטון, והכול מחכה לחותמת ──
+const TYPED='מבצע סוף שבוע על קפה ומאפה';
+const lerpR=(a,b,p)=>a.map((v,i)=>lerp(v,b[i],p));
+function content(t){
+  const l3=t-S[2];if(l3<.4)return;
+  const ts=stampT(),exit=eIn(prog(t,S[5]-.3,S[5]+.3));if(exit>=1)return;
+  ctx.save();ctx.translate(0,-exit*40);const XA=1-exit;
+  const acc=mix(C.gray,C.orange,prog(l3,4.4,5.0));
+  // שורת הטקסט המוקלדת, ואז פיזור האותיות אל התוצרים
+  if(l3<3.7){
+    ctx.direction='rtl';ctx.textBaseline='middle';setFont(52,500);
+    const n=Math.round(prog(l3,.5,2.0)*TYPED.length);
+    if(l3<2.4){GA=1;text(TYPED.slice(0,n),890,700,52,{weight:500,align:'right',maxW:720});
+      if(Math.floor(l3*3)%2===0||n<TYPED.length){const w=ctx.measureText(TYPED.slice(0,n)).width;setA(1);ctx.fillStyle=C.orange;ctx.fillRect(884-w-8,672,6,56);}}
+    else{const T=[[790,695],[550,695],[310,695],[730,860],[730,930],[730,1000],[730,1090],[350,900],[350,1000],[350,1080]];
+      for(let i=0;i<TYPED.length;i++){const ch=TYPED[i];if(ch===' ')continue;
+        const x0=890-ctx.measureText(TYPED.slice(0,i)).width-ctx.measureText(ch).width/2,[tx,ty]=T[i%T.length];
+        const p=eInOut(prog(l3,2.4+i*.018,3.15+i*.018));
+        ctx.save();ctx.translate(lerp(x0,tx,p)+Math.sin(p*Math.PI)*(rnd(i)-.5)*160,lerp(700,ty,p)-Math.sin(p*Math.PI)*60);ctx.rotate(p*(rnd(i+5)-.5)*5);
+        GA=1-prog(p,.55,1);setA(1);ctx.textAlign='center';setFont(52,500);ctx.fillStyle=C.ink;ctx.fillText(ch,0,0);ctx.restore();}}
+  }
+  // שלוש תגיות רעיון
+  const ca=1-prog(t,S[3]-.2,S[3]+.3);
+  if(ca>0)[790,550,310].forEach((x,k)=>{const p=prog(l3,3.0+k*.15,3.4+k*.15);if(p<=0)return;
+    ctx.save();ctx.translate(x,695);ctx.scale(eBack(p),eBack(p));GA=clamp(p*3)*ca*XA;setA(1);
+    ctx.fillStyle=C.page;rr(-108,-36,216,72,36);sh(20,8);ctx.fill();noSh();ctx.strokeStyle=C.ink;ctx.lineWidth=3;ctx.stroke();
+    ctx.fillStyle=acc;ctx.beginPath();ctx.arc(72,0,13,0,7);ctx.fill();ctx.fillStyle=C.ink;setA(.7);rr(-80,-8,[120,96,108][k],16,8);ctx.fill();ctx.restore();});
+  // פוסט, תמונה, סרטון
+  const mv=eInOut(prog(t,S[3]-.1,S[3]+.6));
+  const rp=lerpR([560,790,340,390],[700,760,200,240],mv),ri=lerpR([180,790,340,390],[450,760,210,240],mv);
+  const ve=eInOut(prog(t,S[3]+.6,S[3]+1.4)),rv=lerpR([450,760,210,240],[190,690,240,427],ve);
+  const wait=prog(t,S[4],S[4]+.5);
+  const item=(k,r,tin,draw)=>{const p=k===2?prog(t,S[3]+.6,S[3]+.8):prog(l3,tin,tin+.45);if(p<=0)return;
+    const rel=prog(t,ts+.6+k*.3,ts+1.0+k*.3),f=eOut(rel),s=(k===2?1:eBack(p))*(1+.04*f),cx=r[0]+r[2]/2,cy=r[1]+r[3]/2;
+    ctx.save();ctx.translate(cx,cy-22*f);ctx.scale(s,s);ctx.translate(-cx,-cy);
+    GA=clamp(p*3)*XA;setA(1);draw(r);
+    const dim=.55*wait*(1-rel);if(dim>0){setA(dim);ctx.fillStyle=C.page;rr(r[0]-2,r[1]-2,r[2]+4,r[3]+4,Math.min(r[2],r[3])*.07);ctx.fill();}
+    if(rel>0){setA(1);ctx.fillStyle=C.green;ctx.beginPath();ctx.arc(r[0]+r[2]-6,r[1]+6,24*eBack(rel),0,7);ctx.fill();check(r[0]+r[2]-6,r[1]+6,24,prog(rel,.3,1),C.page,6);}
+    ctx.restore();};
+  item(0,rp,3.3,r=>postCard(...r,acc));
+  item(1,ri,3.5,r=>pic(...r,acc,t,false));
+  const playing=t<S[4];
+  item(2,rv,0,r=>{pic(...r,acc,Math.min(t,S[4]),true);
+    const pp=eBack(prog(t,S[3]+1.4,S[3]+1.8));if(pp>0){ctx.fillStyle=C.page;ctx.beginPath();ctx.arc(r[0]+r[2]/2,r[1]+r[3]*.25,34*pp,0,7);ctx.fill();
+      ctx.fillStyle=C.ink;ctx.beginPath();if(playing){ctx.moveTo(r[0]+r[2]/2-10,r[1]+r[3]*.25-15);ctx.lineTo(r[0]+r[2]/2-10,r[1]+r[3]*.25+15);ctx.lineTo(r[0]+r[2]/2+16,r[1]+r[3]*.25);ctx.fill();}
+      else{ctx.fillRect(r[0]+r[2]/2-12,r[1]+r[3]*.25-14,8,28);ctx.fillRect(r[0]+r[2]/2+4,r[1]+r[3]*.25-14,8,28);}
+      const a0=ctx.globalAlpha;ctx.globalAlpha=a0*.4;ctx.fillStyle=C.page;rr(r[0]+18,r[1]+r[3]-30,r[2]-36,8,4);ctx.fill();
+      ctx.globalAlpha=a0;ctx.fillStyle=C.orange;rr(r[0]+18,r[1]+r[3]-30,(r[2]-36)*prog(Math.min(t,S[4]),S[3]+1.7,S[4]+1.5),8,4);ctx.fill();}});
+  // שלושת צבעי המותג ליד שם המותג
+  [C.ink,C.orange,C.green].forEach((c,k)=>{const p=prog(l3,4.3+k*.12,4.6+k*.12);if(p>0){GA=XA;setA(1);ctx.fillStyle=c;ctx.beginPath();ctx.arc(345+k*38,612,14*eBack(p),0,7);ctx.fill();}});
+  // מטבע שלא זז עד לאישור
+  const cp=prog(t,S[4]+.4,S[4]+.8);
+  if(cp>0){const ok=prog(t,ts+.5,ts+.9);ctx.save();ctx.translate(850,628);ctx.scale(eBack(cp),eBack(cp));GA=clamp(cp*3)*XA;setA(1);
+    ctx.fillStyle=C.straw;ctx.beginPath();ctx.arc(0,0,32,0,7);sh(16,6);ctx.fill();noSh();ctx.strokeStyle=C.ink;ctx.lineWidth=3;ctx.stroke();
+    ctx.direction='rtl';ctx.textAlign='center';ctx.textBaseline='middle';setFont(34,900);ctx.fillStyle=C.ink;ctx.fillText('₪',0,3);
+    ctx.strokeStyle=mix(C.gray,C.green,ok);ctx.lineWidth=4;if(ok<1)ctx.setLineDash([7,9]);ctx.beginPath();ctx.arc(0,0,46,0,7);ctx.stroke();ctx.setLineDash([]);ctx.restore();}
+  // "ממתין לאישור" ואז החותמת
+  const wa=prog(t,S[4]+.7,S[4]+1.1)*(1-prog(t,ts-.25,ts-.05));
+  if(wa>0){GA=wa*XA;text('ממתין לאישור',710,1140,46,{weight:500,color:C.gray});
+    for(let k=0;k<3;k++){setA(.35+.65*Math.max(0,Math.sin(t*3-k*.9)));ctx.fillStyle=C.gray;ctx.beginPath();ctx.arc(530-k*26,1142,7,0,7);ctx.fill();}}
+  const sp=prog(t,ts,ts+.22);
+  if(sp>0){const sc=lerp(2.3,1,eOut(sp)),r2=prog(t,ts+.18,ts+.85);
+    if(r2>0&&r2<1){GA=(1-r2)*.5*XA;setA(1);ctx.strokeStyle=C.green;ctx.lineWidth=5;ctx.beginPath();ctx.ellipse(690,1142,200+r2*80,96+r2*40,-.11,0,7);ctx.stroke();}
+    ctx.save();ctx.translate(690,1142);ctx.rotate(-.11);ctx.scale(sc,sc);GA=clamp(sp*2.5)*XA;setA(1);
+    ctx.strokeStyle=C.green;ctx.lineWidth=10;rr(-168,-70,336,140,22);ctx.stroke();ctx.lineWidth=3;rr(-152,-54,304,108,12);ctx.stroke();
+    text('מאושר',0,6,90,{color:C.green,maxW:280});ctx.restore();}
+  ctx.restore();GA=1;
+}
+
+// ── הפונקציה היחידה שמציירת פריים: תלויה רק בזמן t (בשניות) ──
+function drawFrame(t){
+  ctx.setTransform(1,0,0,1,0,0);ctx.setLineDash([]);noSh();ctx.globalCompositeOperation='source-over';
+  background(t);
+  const z=1+.03*t/DURATION,dt=t-stampT(),thump=dt>0?5*Math.exp(-dt*9)*Math.sin(dt*42):0; // דחיפת מצלמה איטית + רעד קטן של הדף בחותמת
+  ctx.save();ctx.translate(540,700);ctx.scale(z,z);ctx.translate(-540,-700);
+  ctx.save();ctx.translate(0,thump);
+  page(t);wordmark(t);chips2(t);content(t);notes(t);
+  ctx.restore();
+  headlines(t);
+  ctx.restore();
+  GA=1;post();ctx.globalAlpha=1;
+}
+
+window.ready=Promise.all(['500','900'].flatMap(w=>[document.fonts.load(`${w} 40px "HeeboHe"`,'אבג'),document.fonts.load(`${w} 40px "HeeboLat"`,'abc')])).then(()=>true);
+if(location.search.includes('render')){document.body.classList.add('render');}
+else window.ready.then(()=>{const t0=performance.now();(function loop(){drawFrame(((performance.now()-t0)/1000)%DURATION);requestAnimationFrame(loop);})();});
+</script>
+</body>
+</html>
